@@ -2,7 +2,7 @@
 import re
 import unicodedata
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import datetime
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -19,6 +19,9 @@ from .security import contrasenas, tokens, usuario_actual
 from .services.ai_agent import AgenteIA
 from .services.auditor import ScraperError, ServicioAuditoria
 from .services.exportador_csv import ExportadorCSV
+from .services.historial_auditorias import (
+    FiltroInvalido, ServicioHistorial, TiendaNoEncontrada, calcular_variacion, interpretar_intervalo,
+)
 from .services.pdf_report import GeneradorReportePDF
 from .services.seguridad_url import URLNoPermitida, politica_por_defecto
 
@@ -40,6 +43,7 @@ auditorias = AuditoriaRepositorio(db)
 servicio_auditoria = ServicioAuditoria()
 generador_pdf = GeneradorReportePDF()
 exportador_csv = ExportadorCSV()
+servicio_historial = ServicioHistorial(tiendas, auditorias)
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -167,54 +171,16 @@ def eliminar_tienda(tienda_id: int, usuario: Usuario = Depends(usuario_actual)):
 
 
 # ----------------------------------------------------------- HU-06 Historial
-FECHA_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
-def _fecha_filtro(valor: Optional[str]) -> Optional[date]:
-    """HU-M03: convierte un parámetro AAAA-MM-DD; vacío equivale a sin límite."""
-    if valor is None or not valor.strip():
-        return None
-    valor = valor.strip()
-    try:
-        if not FECHA_RE.match(valor):
-            raise ValueError
-        return datetime.strptime(valor, "%Y-%m-%d").date()
-    except ValueError:
-        raise error(422, f"La fecha «{valor}» no es válida. Usa el formato AAAA-MM-DD.")
-
-
 @app.get("/api/tiendas/{tienda_id}/auditorias")
 def historial(tienda_id: int, desde: Optional[str] = None, hasta: Optional[str] = None,
               usuario: Usuario = Depends(usuario_actual)):
-    tienda = tiendas.obtener(usuario.id, tienda_id)
-    if not tienda:
-        raise error(404, "Tienda no encontrada.")
-    f_desde, f_hasta = _fecha_filtro(desde), _fecha_filtro(hasta)
-    if f_desde and f_hasta and f_desde > f_hasta:
-        raise error(422, "La fecha inicial no puede ser posterior a la fecha final.")
-
-    # La variación se calcula sobre el historial completo, para que cada auditoría se compare
-    # con su anterior real aunque esa quede fuera del filtro.
-    completo = auditorias.listar_por_tienda(tienda_id)
-    variaciones = {a.id: _variacion(a, completo[i + 1] if i + 1 < len(completo) else None)
-                   for i, a in enumerate(completo)}
-    filtradas = auditorias.listar_por_tienda(tienda_id, f_desde, f_hasta) if (f_desde or f_hasta) else completo
-    salida = [{**a.resumen(), "variacion": variaciones[a.id]} for a in filtradas]
-    return {
-        "tienda": tienda.a_dict(),
-        "auditorias": salida,
-        "total": len(completo),
-        "filtro": {"desde": f_desde.isoformat() if f_desde else None,
-                   "hasta": f_hasta.isoformat() if f_hasta else None},
-    }
-
-
-def _variacion(a, previa) -> Optional[dict]:
-    if not previa:
-        return None
-    dif = lambda x, y: (x - y) if x is not None and y is not None else None  # noqa: E731
-    return {"codigo_anterior": previa.codigo, "rendimiento": dif(a.rendimiento, previa.rendimiento),
-            "seo": dif(a.seo, previa.seo)}
+    """La ruta solo atiende HTTP: delega el caso de uso y traduce sus errores (Actividad 6)."""
+    try:
+        return servicio_historial.consultar(usuario.id, tienda_id, desde, hasta)
+    except TiendaNoEncontrada as e:
+        raise error(404, str(e))
+    except FiltroInvalido as e:
+        raise error(422, str(e))
 
 
 # ------------------------------------------------- HU-03 / HU-04 Auditorías
@@ -234,7 +200,7 @@ async def ejecutar_auditoria(datos: AuditoriaIn, usuario: Usuario = Depends(usua
 
 def _detalle(a) -> dict:
     d = a.a_dict()
-    d["variacion"] = _variacion(a, auditorias.anterior(a))
+    d["variacion"] = calcular_variacion(a, auditorias.anterior(a))
     return d
 
 
@@ -277,10 +243,11 @@ def exportar_csv(tienda_id: Optional[int] = None, desde: Optional[str] = None, h
         tienda = tiendas.obtener(usuario.id, tienda_id)
         if not tienda:
             raise error(404, "Tienda no encontrada.")
-    f_desde, f_hasta = _fecha_filtro(desde), _fecha_filtro(hasta)
-    if f_desde and f_hasta and f_desde > f_hasta:
-        raise error(422, "La fecha inicial no puede ser posterior a la fecha final.")
-    filas = auditorias.listar_por_usuario(usuario.id, tienda_id, f_desde, f_hasta)
+    try:
+        intervalo = interpretar_intervalo(desde, hasta)
+    except FiltroInvalido as e:
+        raise error(422, str(e))
+    filas = auditorias.listar_por_usuario(usuario.id, tienda_id, intervalo.desde, intervalo.hasta)
     # Nombre de archivo ASCII legible: "Zapatería El Ñandú" -> "zapateria-el-nandu"
     ascii_ = unicodedata.normalize("NFKD", tienda.nombre if tienda else "todas").encode("ascii", "ignore").decode()
     base = re.sub(r"[^a-z0-9]+", "-", ascii_.lower()).strip("-")

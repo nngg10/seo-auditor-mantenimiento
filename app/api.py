@@ -19,6 +19,7 @@ from .security import contrasenas, tokens, usuario_actual
 from .services.ai_agent import AgenteIA
 from .services.auditor import ScraperError, ServicioAuditoria
 from .services.exportador_csv import ExportadorCSV
+from .services.historial_auditorias import FiltroInvalido, ServicioHistorial, TiendaNoEncontrada
 from .services.pdf_report import GeneradorReportePDF
 from .services.seguridad_url import URLNoPermitida, politica_por_defecto
 
@@ -40,6 +41,7 @@ auditorias = AuditoriaRepositorio(db)
 servicio_auditoria = ServicioAuditoria()
 generador_pdf = GeneradorReportePDF()
 exportador_csv = ExportadorCSV()
+servicio_historial = ServicioHistorial(tiendas, auditorias)
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -186,27 +188,13 @@ def _fecha_filtro(valor: Optional[str]) -> Optional[date]:
 @app.get("/api/tiendas/{tienda_id}/auditorias")
 def historial(tienda_id: int, desde: Optional[str] = None, hasta: Optional[str] = None,
               usuario: Usuario = Depends(usuario_actual)):
-    tienda = tiendas.obtener(usuario.id, tienda_id)
-    if not tienda:
-        raise error(404, "Tienda no encontrada.")
-    f_desde, f_hasta = _fecha_filtro(desde), _fecha_filtro(hasta)
-    if f_desde and f_hasta and f_desde > f_hasta:
-        raise error(422, "La fecha inicial no puede ser posterior a la fecha final.")
-
-    # La variación se calcula sobre el historial completo, para que cada auditoría se compare
-    # con su anterior real aunque esa quede fuera del filtro.
-    completo = auditorias.listar_por_tienda(tienda_id)
-    variaciones = {a.id: _variacion(a, completo[i + 1] if i + 1 < len(completo) else None)
-                   for i, a in enumerate(completo)}
-    filtradas = auditorias.listar_por_tienda(tienda_id, f_desde, f_hasta) if (f_desde or f_hasta) else completo
-    salida = [{**a.resumen(), "variacion": variaciones[a.id]} for a in filtradas]
-    return {
-        "tienda": tienda.a_dict(),
-        "auditorias": salida,
-        "total": len(completo),
-        "filtro": {"desde": f_desde.isoformat() if f_desde else None,
-                   "hasta": f_hasta.isoformat() if f_hasta else None},
-    }
+    """La ruta solo atiende HTTP: delega el caso de uso y traduce sus errores (Actividad 6)."""
+    try:
+        return servicio_historial.consultar(usuario.id, tienda_id, desde, hasta)
+    except TiendaNoEncontrada as e:
+        raise error(404, str(e))
+    except FiltroInvalido as e:
+        raise error(422, str(e))
 
 
 def _variacion(a, previa) -> Optional[dict]:
